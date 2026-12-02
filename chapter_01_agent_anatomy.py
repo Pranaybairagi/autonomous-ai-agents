@@ -10,9 +10,11 @@ Demonstrates:
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Any, Callable, Optional
-import json
+from typing import Dict, List, Callable, Optional
 import re
+import sys
+
+from llm_client import LLMUnavailableError, chat_completion, detect_provider
 
 @dataclass
 class AgentStep:
@@ -151,18 +153,84 @@ class AutonomousAgentHarness:
         print("=" * 60)
         return state
 
+    def run_live(self, goal: str, llm_fn: Callable[[List[Dict[str, str]]], str] = None) -> AgentState:
+        """
+        Executes a live ReAct loop against a real LLM provider (Ollama, OpenAI, or Anthropic)
+        using llm_client.chat_completion, enforcing max_steps and tool boundaries.
+        """
+        state = AgentState(goal=goal, max_steps=self.max_steps)
+        system_prompt = self.compile_system_prompt(state)
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Begin working on GOAL: {goal}"},
+        ]
+
+        print("\n" + "=" * 60)
+        print("🚀 INITIALIZING LIVE AGENT RUN")
+        print(f"🎯 GOAL: {state.goal}")
+        print(f"🛡️  STEP BUDGET: {state.max_steps}")
+        print("=" * 60)
+
+        for step_idx in range(1, self.max_steps + 1):
+            state.current_step = step_idx
+            print(f"\n--- [CYCLE STEP {step_idx} of {self.max_steps}] ---")
+            raw_reply = llm_fn(messages) if llm_fn else chat_completion(messages).content
+            messages.append({"role": "assistant", "content": raw_reply})
+
+            thought, tool_name, tool_arg, final_answer = self.parse_llm_response(raw_reply)
+            step = AgentStep(step_number=step_idx, thought=thought)
+            print(f"🧠 Thought: {thought}")
+
+            if final_answer:
+                state.is_completed = True
+                state.final_output = final_answer
+                state.history.append(step)
+                print(f"\n✅ FINAL ANSWER REACHED:\n   {final_answer}")
+                break
+
+            if tool_name:
+                step.action = f"{tool_name}({tool_arg})"
+                print(f"⚡ Action Invoked: {step.action}")
+                if tool_name in self.tools:
+                    try:
+                        observation = self.tools[tool_name](tool_arg or "")
+                    except Exception as err:
+                        observation = f"Tool runtime error: {err}"
+                else:
+                    observation = f"Error: Tool '{tool_name}' does not exist in registry."
+                step.observation = observation
+                print(f"👁️ Observation: {observation}")
+                messages.append({"role": "user", "content": f"OBSERVATION: {observation}"})
+            else:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Protocol reminder: output ACTION: <tool>(<arg>) or FINAL_ANSWER: <summary>.",
+                    }
+                )
+            state.history.append(step)
+
+        print("\n" + "=" * 60)
+        print(f"🏁 LIVE RUN FINISHED. Total Steps: {len(state.history)} | Success: {state.is_completed}")
+        print("=" * 60)
+        return state
+
 if __name__ == "__main__":
-    # Example Demonstration Trace
     agent_harness = AutonomousAgentHarness(tools=AVAILABLE_TOOLS, max_steps=4)
-    
-    # Trace of LLM outputs (in production, these come from your LLM API call)
+    goal = "Audit production system reliability and verify SLA compliance."
+    use_demo = "--demo" in sys.argv or detect_provider() is None
+
+    if not use_demo:
+        try:
+            agent_harness.run_live(goal=goal)
+            sys.exit(0)
+        except LLMUnavailableError as exc:
+            print(f"[INFO] Live LLM unavailable ({exc}); falling back to --demo trace.")
+
+    print("[SIMULATED DEMO MODE] Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or run Ollama to execute live.")
     trace = [
         "THOUGHT: To evaluate system health, I must first inspect the current API error rate.\nACTION: query_metrics(api_error_rate)",
         "THOUGHT: The error rate is 0.04%. I need to verify whether this is safely below the SLA threshold of 0.05%.\nACTION: evaluate_threshold(0.04 < 0.05)",
         "THOUGHT: Both the error metric and SLA threshold conditions have been validated.\nFINAL_ANSWER: System health is nominal. Current API error rate is 0.04%, which remains compliant with the < 0.05% SLA threshold."
     ]
-
-    agent_harness.run(
-        goal="Audit production system reliability and verify SLA compliance.",
-        simulated_responses=trace
-    )
+    agent_harness.run(goal=goal, simulated_responses=trace)
